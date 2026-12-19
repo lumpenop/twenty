@@ -12,7 +12,7 @@ import axios, {
 import { isNonEmptyString, isNumber } from '@sniptt/guards';
 import { isDefined } from 'twenty-shared/utils';
 
-import { buildAxiosFetch } from '@lifeomic/axios-fetch';
+import { type AxiosTransformer, buildAxiosFetch } from '@lifeomic/axios-fetch';
 import { type FetchLike } from '@modelcontextprotocol/client';
 
 import { MetricsService } from 'src/engine/core-modules/metrics/metrics.service';
@@ -28,6 +28,23 @@ import { resolveAndValidateHostname } from 'src/engine/core-modules/secure-http-
 import { TwentyConfigService } from 'src/engine/core-modules/twenty-config/twenty-config.service';
 
 import { type OutboundRequestContext } from './outbound-request-context.type';
+
+// axios-fetch sends `content-type: text/plain;charset=UTF-8` on every request
+// the caller gave no Content-Type, GETs included. Native fetch only sets it for
+// a body, and some servers (Stripe's OAuth metadata endpoint) reject it.
+const omitDefaultContentTypeWithoutBody: AxiosTransformer = (
+  config,
+  _input,
+  init,
+) => {
+  if (isDefined(init?.body) || new Headers(init?.headers).has('content-type')) {
+    return config;
+  }
+
+  const { 'content-type': _contentType, ...headers } = config.headers ?? {};
+
+  return { ...config, headers };
+};
 
 type LogAttributes = Record<string, string | number | undefined>;
 
@@ -253,7 +270,10 @@ export class SecureHttpClientService {
       return globalThis.fetch;
     }
 
-    return buildAxiosFetch(this.getHttpClient()) as typeof globalThis.fetch;
+    return buildAxiosFetch(
+      this.getHttpClient(),
+      omitDefaultContentTypeWithoutBody,
+    ) as typeof globalThis.fetch;
   }
 
   createFetchLike({
@@ -265,8 +285,17 @@ export class SecureHttpClientService {
   }): FetchLike {
     const axiosFetch = buildAxiosFetch(
       this.getHttpClient({ timeout: timeoutMs }, context),
-      (config, _input, init) =>
-        init?.redirect === 'manual' ? { ...config, maxRedirects: 0 } : config,
+      (config, input, init) => {
+        const transformedConfig = omitDefaultContentTypeWithoutBody(
+          config,
+          input,
+          init,
+        );
+
+        return init?.redirect === 'manual'
+          ? { ...transformedConfig, maxRedirects: 0 }
+          : transformedConfig;
+      },
     );
 
     return (url, init) => axiosFetch(url.toString(), init);
